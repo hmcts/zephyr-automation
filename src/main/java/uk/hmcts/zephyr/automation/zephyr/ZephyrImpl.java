@@ -88,6 +88,7 @@ public class ZephyrImpl {
     }
 
     public ZephyrCycleResponse createCycle(ZephyrCycle cycle) {
+        log.info("Creating Zephyr cycle with name: {}", cycle.getName());
         return zephyrClient.createCycle(cycle);
     }
 
@@ -105,7 +106,8 @@ public class ZephyrImpl {
         return zephyrClient.updateExecutionStatus(statusUpdateRequest);
     }
 
-    public void attachEvidence(String entityType, String entityId, FormData formData) {
-        zephyrFormClient.attachEvidence(entityType, entityId, formData);
+    public void attachEvidence(ZephyrExecutionSearchResponse.Execution execution, FormData formData) {
+        zephyrFormClient.attachEvidence(execution.getId(), execution.getProjectId(), execution.getIssueId(),
+            execution.getCycleId(), execution.getVersionId(), formData);
     }
 }

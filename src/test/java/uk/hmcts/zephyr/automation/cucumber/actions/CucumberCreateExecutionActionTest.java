@@ -167,7 +167,7 @@ class CucumberCreateExecutionActionTest {
             doNothing().when(action).attachFileToExecution(any(), any());
             action.processEmbedding(execution, embedding);
 
-            verify(action).attachFileToExecution("a1d2fbf8-a645-4b71-9cc9-f353e67305fd", embedding);
+            verify(action).attachFileToExecution(execution, embedding);
         }
     }
 

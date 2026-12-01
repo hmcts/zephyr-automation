@@ -9,6 +9,7 @@ import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
 import org.mockito.ArgumentCaptor;
 import org.mockito.MockedStatic;
+import org.mockito.InOrder;
 import uk.hmcts.zephyr.automation.Config;
 import uk.hmcts.zephyr.automation.TagService;
 import uk.hmcts.zephyr.automation.jira.JiraConfig;
@@ -26,14 +27,17 @@ import uk.hmcts.zephyr.automation.zephyr.models.ZephyrCycleResponse;
 import uk.hmcts.zephyr.automation.zephyr.models.ZephyrExecutionSearchResponse;
 import uk.hmcts.zephyr.automation.zephyr.models.ZephyrExecutionStatusUpdateRequest;
 
+import java.util.Arrays;
 import java.util.List;
 import java.util.Optional;
+import java.util.stream.IntStream;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.inOrder;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.mockStatic;
 import static org.mockito.Mockito.never;
@@ -91,8 +95,10 @@ class AbstractCreateExecutionActionTest {
         configMock.verify(Config::getZephyr, never());
     }
 
-    @Test
-    void givenTestsWithJiraKeys_whenProcessTests_thenCreatesCycleAndUpdatesExecutions() {
+    @ParameterizedTest
+    @CsvSource({"1, 1", "499, 499", "500, 500", "501, 500|1", "1000, 500|500", "1001, 500|500|1"})
+    void given_testsWithJiraKeys_when_processing_then_updatesStatusesInBatchesOfAtMost500(
+        int executionCount, String expectedBatchSizes) {
         ZephyrImpl zephyr = mock(ZephyrImpl.class);
         JiraImpl jira = mock(JiraImpl.class);
         configMock.when(Config::getReportPath).thenReturn("/tmp/report.json");
@@ -102,15 +108,19 @@ class AbstractCreateExecutionActionTest {
         configMock.when(Config::getExecutionEnvironment).thenReturn("Some-Env");
         final TestCreateExecutionAction action = new TestCreateExecutionAction(tagService);
 
-        ZephyrTest test = new DummyZephyrTest("Scenario with key", ZephyrConstants.ExecutionStatus.PASS);
-        when(tagService.extractJiraKeyFromTag(test)).thenReturn(Optional.of("CASE-1"));
-
-        JiraSearchResponse.JiraIssueSummary issueSummary = JiraSearchResponse.JiraIssueSummary.builder()
-            .key("CASE-1")
-            .id("101")
-            .build();
+        List<ZephyrTest> tests = IntStream.rangeClosed(1, executionCount)
+            .mapToObj(index -> (ZephyrTest) new DummyZephyrTest(
+                "Scenario " + index, ZephyrConstants.ExecutionStatus.PASS))
+            .toList();
+        for (int index = 0; index < tests.size(); index++) {
+            when(tagService.extractJiraKeyFromTag(tests.get(index))).thenReturn(Optional.of("CASE-" + (index + 1)));
+        }
+        final List<String> issueKeys = IntStream.rangeClosed(1, executionCount)
+            .mapToObj(index -> "CASE-" + index).toList();
         JiraSearchResponse searchResponse = JiraSearchResponse.builder()
-            .issues(List.of(issueSummary))
+            .issues(IntStream.rangeClosed(1, executionCount)
+                .mapToObj(index -> JiraSearchResponse.JiraIssueSummary.builder()
+                    .key("CASE-" + index).id(String.valueOf(index)).build()).toList())
             .build();
         when(jira.searchIssues(any())).thenReturn(searchResponse);
 
@@ -122,15 +132,19 @@ class AbstractCreateExecutionActionTest {
         when(zephyr.getAddTestsToCycleJobProgress(anyString()))
             .thenReturn(ZephyrBulkExecutionResponse.builder().progress(1.0).build());
 
-        ZephyrExecutionSearchResponse.Execution execution = new ZephyrExecutionSearchResponse.Execution();
-        execution.setIssueKey("CASE-1");
-        execution.setId("55");
+        final List<String> executionIds = IntStream.rangeClosed(1, executionCount)
+            .mapToObj(index -> "execution-" + index).toList();
         ZephyrExecutionSearchResponse executionSearchResponse = new ZephyrExecutionSearchResponse();
-        executionSearchResponse.setExecutions(List.of(execution));
-        when(zephyr.searchExecutions("cycle-1", JiraConfig.getProjectId(), "-1", 1))
+        executionSearchResponse.setExecutions(IntStream.rangeClosed(1, executionCount).mapToObj(index -> {
+            ZephyrExecutionSearchResponse.Execution execution = new ZephyrExecutionSearchResponse.Execution();
+            execution.setIssueKey("CASE-" + index);
+            execution.setId("execution-" + index);
+            return execution;
+        }).toList());
+        when(zephyr.searchExecutions("cycle-1", JiraConfig.getProjectId(), "-1", executionCount))
             .thenReturn(executionSearchResponse);
 
-        action.processTests(List.of(test));
+        action.processTests(tests);
 
         ArgumentCaptor<ZephyrCycle> zephyrCycleCaptor = ArgumentCaptor.forClass(ZephyrCycle.class);
         verify(zephyr).createCycle(zephyrCycleCaptor.capture());
@@ -149,13 +163,24 @@ class AbstractCreateExecutionActionTest {
             ArgumentCaptor.forClass(ZephyrBulkExecutionRequest.class);
         verify(zephyr).addTestsToCycle(cycleIdCaptor.capture(), bulkExecutionCaptor.capture());
         assertEquals("cycle-1", cycleIdCaptor.getValue());
-        assertEquals(List.of("CASE-1"), bulkExecutionCaptor.getValue().getIssues());
+        assertEquals(issueKeys, bulkExecutionCaptor.getValue().getIssues());
 
         ArgumentCaptor<ZephyrExecutionStatusUpdateRequest> statusCaptor =
             ArgumentCaptor.forClass(ZephyrExecutionStatusUpdateRequest.class);
-        verify(zephyr).updateExecutionStatus(statusCaptor.capture());
-        assertEquals(List.of(String.valueOf(execution.getId())), statusCaptor.getValue().getExecutions());
-        assertEquals(ZephyrConstants.ExecutionStatus.PASS.getStatusId(), statusCaptor.getValue().getStatus());
+        List<Integer> batchSizes = Arrays.stream(expectedBatchSizes.split("\\|"))
+            .map(Integer::valueOf).toList();
+        verify(zephyr, times(batchSizes.size())).updateExecutionStatus(statusCaptor.capture());
+        List<ZephyrExecutionStatusUpdateRequest> requests = statusCaptor.getAllValues();
+        assertEquals(batchSizes, requests.stream().map(request -> request.getExecutions().size()).toList());
+        assertEquals(executionIds, requests.stream().flatMap(request -> request.getExecutions().stream()).toList());
+        for (ZephyrExecutionStatusUpdateRequest request : requests) {
+            assertEquals(ZephyrConstants.ExecutionStatus.PASS.getStatusId(), request.getStatus());
+        }
+        InOrder order = inOrder(zephyr);
+        for (ZephyrExecutionStatusUpdateRequest request : requests) {
+            order.verify(zephyr).updateExecutionStatus(request);
+            order.verify(zephyr).getAddTestsToCycleJobProgress("status-job-123");
+        }
     }
 
     @Nested
@@ -286,15 +311,13 @@ class AbstractCreateExecutionActionTest {
         Attachment attachment = new TestAttachment("screenshot.png", "image/png", new byte[]{1, 2, 3});
         String executionId = "a1d2fbf8-a645-4b71-9cc9-f353e67305fd";
 
-        action.attachFileToExecution(executionId, attachment);
+        ZephyrExecutionSearchResponse.Execution execution = new ZephyrExecutionSearchResponse.Execution();
+        execution.setId(executionId);
+        action.attachFileToExecution(execution, attachment);
 
-        ArgumentCaptor<String> entityTypeCaptor = ArgumentCaptor.forClass(String.class);
-        ArgumentCaptor<String> entityIdCaptor = ArgumentCaptor.forClass(String.class);
         ArgumentCaptor<FormData> formDataCaptor = ArgumentCaptor.forClass(FormData.class);
-        verify(zephyr).attachEvidence(entityTypeCaptor.capture(), entityIdCaptor.capture(), formDataCaptor.capture());
+        verify(zephyr).attachEvidence(eq(execution), formDataCaptor.capture());
 
-        assertEquals("EXECUTION", entityTypeCaptor.getValue());
-        assertEquals(executionId, entityIdCaptor.getValue());
         FormData formData = formDataCaptor.getValue();
         assertEquals(attachment.getContentType(), formData.getContentType());
         assertEquals(attachment.getFileName(), formData.getFileName());
