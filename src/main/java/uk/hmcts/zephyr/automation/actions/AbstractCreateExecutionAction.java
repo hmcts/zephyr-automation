@@ -34,6 +34,8 @@ public abstract class AbstractCreateExecutionAction<T extends ZephyrTest>
     extends AbstractTicketAction<T>
     implements CreateExecutionAction {
 
+    private static final int MAX_BULK_EXECUTION_STATUS_UPDATES = 500;
+
     protected AbstractCreateExecutionAction(TagService<T> tagService) {
         super(tagService);
     }
@@ -80,13 +82,13 @@ public abstract class AbstractCreateExecutionAction<T extends ZephyrTest>
         return scenarioResults;
     }
 
-    public void attachFileToExecution(String executionId, Attachment attachment) {
+    public void attachFileToExecution(ZephyrExecutionSearchResponse.Execution execution, Attachment attachment) {
         FormData formData = new FormData(
             attachment.getContentType(),
             attachment.getFileName(),
             attachment.getContent()
         );
-        Config.getZephyr().attachEvidence("EXECUTION", executionId, formData);
+        Config.getZephyr().attachEvidence(execution, formData);
     }
 
 
@@ -97,16 +99,18 @@ public abstract class AbstractCreateExecutionAction<T extends ZephyrTest>
 
         //Bulk update execution status for each status group to minimize API calls
 
-        executionsByStatus.forEach((key, value) -> {
-            ZephyrExecutionStatusUpdateRequest request = ZephyrExecutionStatusUpdateRequest.builder()
-                .executions(value.stream()
-                    .map(sr -> sr.getExecutionDetail().getId())
-                    .map(String::valueOf)
-                    .toList())
-                .status(key.getStatusId())
-                .build();
-            String jobProgressToken = Config.getZephyr().updateExecutionStatus(request);
-            waitForJob(jobProgressToken);
+        executionsByStatus.forEach((status, results) -> {
+            for (int offset = 0; offset < results.size(); offset += MAX_BULK_EXECUTION_STATUS_UPDATES) {
+                int batchEnd = Math.min(offset + MAX_BULK_EXECUTION_STATUS_UPDATES, results.size());
+                ZephyrExecutionStatusUpdateRequest request = ZephyrExecutionStatusUpdateRequest.builder()
+                    .executions(results.subList(offset, batchEnd).stream()
+                        .map(result -> result.getExecutionDetail().getId())
+                        .toList())
+                    .status(status.getStatusId())
+                    .build();
+                String jobProgressToken = Config.getZephyr().updateExecutionStatus(request);
+                waitForJob(jobProgressToken);
+            }
         });
 
         if (Config.getSuccessStatusId() != null && Config.getFailedStatusId() != null) {
@@ -116,11 +120,11 @@ public abstract class AbstractCreateExecutionAction<T extends ZephyrTest>
     }
 
     private void assignExecutionDetails(List<ScenarioResult> scenarioResults, String cycleId) {
-
         List<String> jiraKeys = scenarioResults.stream()
             .map(ScenarioResult::getIssueKey)
             .toList();
-
+        log.info("Assigning Zephyr execution details to scenario results for cycle: {} to jira keys {}",
+            cycleId, jiraKeys);
         //Bulk link test to the cycle to minimize API
         ZephyrBulkExecutionRequest bulkExecutionRequest = ZephyrBulkExecutionRequest.builder()
             .issues(jiraKeys)

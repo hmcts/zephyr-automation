@@ -37,9 +37,6 @@ public class CucumberCreateExecutionAction
 
         List<ScenarioResult> scenarioResults = processTests(tests);
         if (Config.shouldAttachEvidence()) {
-            if (true) {
-                log.error("Attaching Evidence is not currently supported");
-            }
             scenarioResults.stream()
                 .filter(scenarioResult -> hasEmbeddings(scenarioResult.getTest()))
                 .filter(scenarioResult -> scenarioResult.getExecutionDetail() != null)
@@ -66,7 +63,7 @@ public class CucumberCreateExecutionAction
             embedding.getMimeType(),
             executionDetail.getIssueKey(),
             executionDetail.getId());
-        attachFileToExecution(executionDetail.getId(), embedding);
+        attachFileToExecution(executionDetail, embedding);
     }
 
 
